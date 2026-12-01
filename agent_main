@@ -1,0 +1,225 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using Azure.Identity;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.SemanticKernel;
+using Microsoft.SemanticKernel.ChatCompletion;
+using Microsoft.SemanticKernel.Connectors.AzureOpenAI;
+using OpenTelemetry;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
+
+// Enable Semantic Kernel's built-in OpenTelemetry diagnostics
+AppContext.SetSwitch("Microsoft.SemanticKernel.Experimental.GenAI.EnableOTelDiagnostics", true);
+AppContext.SetSwitch("Microsoft.SemanticKernel.Experimental.GenAI.EnableOTelDiagnosticsSensitive", true);
+
+// 1. Configure OpenTelemetry Tracing
+using var tracerProvider = Sdk.CreateTracerProviderBuilder()
+    .SetResourceBuilder(ResourceBuilder.CreateDefault().AddService("AutonomousOpsAgent"))
+    .AddSource("Microsoft.SemanticKernel*") // Captures LLM & Tool spans
+    .AddSource("OpsAgent.CustomTelemetry")  // Captures custom filter spans
+    .AddConsoleExporter()                   // Swap for .AddOtlpExporter() in prod (Datadog/Jaeger/Azure Monitor)
+    .Build();
+
+// 2. Setup Dependency Injection
+var services = new ServiceCollection();
+services.AddLogging(builder => builder.AddConsole().SetMinimumLevel(LogLevel.Warning));
+
+services.AddSingleton<IOrderService, MockOrderService>();
+services.AddSingleton<IInventoryService, MockInventoryService>();
+
+// Register Execution Context (Scoped per request/workflow)
+services.AddScoped(_ => new AgentExecutionContext(MaxSteps: 5));
+
+// Register Production Filters (Middleware for Tool Execution)
+services.AddScoped<IFunctionInvocationFilter, StepLimitGuardrailFilter>();
+services.AddScoped<IFunctionInvocationFilter, HumanApprovalFilter>();
+
+// Configure Azure OpenAI with Managed Identity / DefaultAzureCredential (No hardcoded keys)
+var kernelBuilder = services.AddKernel();
+kernelBuilder.AddAzureOpenAIChatCompletion(
+    deploymentName: Environment.GetEnvironmentVariable("AZURE_OPENAI_DEPLOYMENT") ?? "gpt-4o",
+    endpoint: Environment.GetEnvironmentVariable("AZURE_OPENAI_ENDPOINT") 
+              ?? throw new InvalidOperationException("Endpoint missing."),
+    credentials: new DefaultAzureCredential()
+);
+
+kernelBuilder.Plugins.AddFromType<OrderManagementPlugin>("OrderTools");
+
+var serviceProvider = services.BuildServiceProvider();
+using var scope = serviceProvider.CreateScope();
+
+var kernel = scope.ServiceProvider.GetRequiredService<Kernel>();
+var chatService = kernel.GetRequiredService<IChatCompletionService>();
+
+// 3. Configure Autonomous Execution
+var executionSettings = new AzureOpenAIPromptExecutionSettings
+{
+    FunctionChoiceBehavior = FunctionChoiceBehavior.Auto(),
+    Temperature = 0.0
+};
+
+var chatHistory = new ChatHistory();
+chatHistory.AddSystemMessage("""
+    You are an autonomous operations agent. 
+    Verify order details and inventory before creating replacements.
+    If a human operator denies an action, acknowledge it and stop immediately.
+    """);
+
+chatHistory.AddUserMessage("Customer #402 says order #ORD-991 arrived damaged. Check stock and issue a replacement if available.");
+
+// 4. Run Agent
+using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+
+Console.WriteLine("Agent starting workflow...\n");
+var response = await chatService.GetChatMessageContentAsync(
+    chatHistory,
+    executionSettings: executionSettings,
+    kernel: kernel,
+    cancellationToken: cts.Token
+);
+
+Console.WriteLine($"\n[Final Agent Output]: {response.Content}");
+
+// ============================================================================
+// GUARDRAIL FILTERS & TELEMETRY
+// ============================================================================
+
+public record AgentExecutionContext(int MaxSteps)
+{
+    public int CurrentStep { get; set; }
+}
+
+/// <summary>
+/// Prevents infinite loops and runaway Azure OpenAI token costs.
+/// </summary>
+public sealed class StepLimitGuardrailFilter(AgentExecutionContext context) : IFunctionInvocationFilter
+{
+    private static readonly ActivitySource Telemetry = new("OpsAgent.CustomTelemetry");
+
+    public async Task OnFunctionInvocationAsync(FunctionInvocationContext invocationContext, Func<FunctionInvocationContext, Task> next)
+    {
+        using var activity = Telemetry.StartActivity("Guardrail.StepLimitCheck");
+        context.CurrentStep++;
+        activity?.SetTag("agent.step.current", context.CurrentStep);
+        activity?.SetTag("agent.step.max", context.MaxSteps);
+
+        if (context.CurrentStep > context.MaxSteps)
+        {
+            activity?.SetStatus(ActivityStatusCode.Error, "Step limit exceeded");
+            throw new InvalidOperationException($"Execution halted: Exceeded maximum allowed tool steps ({context.MaxSteps}).");
+        }
+
+        await next(invocationContext);
+    }
+}
+
+/// <summary>
+/// Intercepts tools marked with [RequiresHumanApproval] and pauses for confirmation.
+/// </summary>
+public sealed class HumanApprovalFilter : IFunctionInvocationFilter
+{
+    private static readonly ActivitySource Telemetry = new("OpsAgent.CustomTelemetry");
+
+    public async Task OnFunctionInvocationAsync(FunctionInvocationContext invocationContext, Func<FunctionInvocationContext, Task> next)
+    {
+        // Check if the target C# method has our custom attribute
+        var requiresApproval = invocationContext.Function.Metadata.AdditionalProperties
+            .ContainsKey("RequiresApproval");
+
+        if (!requiresApproval)
+        {
+            await next(invocationContext);
+            return;
+        }
+
+        using var activity = Telemetry.StartActivity("Guardrail.HumanApproval");
+        activity?.SetTag("tool.name", invocationContext.Function.Name);
+
+        // Serialize arguments so the human reviewer sees exact parameters
+        var argsFormatted = string.Join(", ", invocationContext.Arguments.Select(kv => $"{kv.Key}={kv.Value}"));
+        
+        Console.ForegroundColor = ConsoleColor.Yellow;
+        Console.WriteLine($"\n[APPROVAL REQUIRED] Agent wants to execute '{invocationContext.Function.Name}'");
+        Console.WriteLine($"Parameters: {argsFormatted}");
+        Console.Write("Approve execution? (y/n): ");
+        Console.ResetColor();
+
+        // In a web API / async queue architecture, you would persist state here, 
+        // emit an event/webhook, and resume when the approval callback arrives.
+        var input = Console.ReadLine()?.Trim().ToLowerInvariant();
+
+        if (input == "y")
+        {
+            activity?.SetTag("approval.status", "approved");
+            await next(invocationContext); // Proceed with destructive tool execution
+        }
+        else
+        {
+            activity?.SetTag("approval.status", "rejected");
+            // Return a structured rejection to the LLM instead of crashing
+            invocationContext.Result = new FunctionResult(
+                invocationContext.Function,
+                "Action rejected by human operator. Do not retry this tool."
+            );
+        }
+    }
+}
+
+// ============================================================================
+// PLUGINS & DOMAIN SERVICES
+// ============================================================================
+
+public sealed class OrderManagementPlugin(IOrderService orderService, IInventoryService inventoryService)
+{
+    [KernelFunction("get_order_details")]
+    [Description("Retrieves item SKU and status for a given order ID.")]
+    public async Task<string> GetOrderDetailsAsync(string orderId)
+    {
+        var order = await orderService.GetOrderAsync(orderId);
+        return order is null ? "Order not found." : $"Order {order.Id}: SKU={order.Sku}, Qty={order.Quantity}";
+    }
+
+    [KernelFunction("check_inventory")]
+    [Description("Checks available stock count for a specific product SKU.")]
+    public async Task<int> CheckInventoryAsync(string sku) =>
+        await inventoryService.GetStockCountAsync(sku);
+
+    [KernelFunction("create_replacement_order")]
+    [Description("Creates a free replacement order and charges company inventory.")]
+    // Tagging metadata so HumanApprovalFilter intercepts only mutating/destructive actions
+    [KernelFunctionMetadata("RequiresApproval", true)] 
+    public async Task<string> CreateReplacementOrderAsync(string customerId, string sku, int quantity)
+    {
+        var newOrderId = await orderService.CreateReplacementAsync(customerId, sku, quantity);
+        return $"Replacement order {newOrderId} created.";
+    }
+}
+
+// Custom Attribute helper to attach metadata cleanly to KernelFunctions
+[AttributeUsage(AttributeTargets.Method)]
+public sealed class KernelFunctionMetadataAttribute(string key, object value) : Attribute
+{
+    public string Key { get; } = key;
+    public object Value { get; } = value;
+}
+
+// Mock Services
+public interface IOrderService
+{
+    Task<Order?> GetOrderAsync(string orderId);
+    Task<string> CreateReplacementAsync(string customerId, string sku, int qty);
+}
+public interface IInventoryService { Task<int> GetStockCountAsync(string sku); }
+public record Order(string Id, string Sku, int Quantity);
+
+public class MockOrderService : IOrderService
+{
+    public Task<Order?> GetOrderAsync(string orderId) => Task.FromResult<Order?>(new Order(orderId, "SKU-WIDGET-X", 1));
+    public Task<string> CreateReplacementAsync(string customerId, string sku, int qty) => Task.FromResult("ORD-992-REPL");
+}
+public class MockInventoryService : IInventoryService
+{
+    public Task<int> GetStockCountAsync(string sku) => Task.FromResult(14);
+}
